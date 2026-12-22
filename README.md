@@ -7,9 +7,9 @@
 
 ## 📋 Overview
 
-This project finds bad readings in smart electricity meter (AMI) data. It generates realistic interval data, injects six kinds of anomalies that utilities see in the field, and detects them three ways: utility-style validation rules, an unsupervised Isolation Forest and a supervised XGBoost classifier.
+This project finds bad readings in smart electricity meter (AMI) data. It generates realistic interval data, injects nine kinds of anomalies that utilities see in the field, from single bad readings to faults lasting hours,, and detects them three ways: utility-style validation rules, an unsupervised Isolation Forest and a supervised XGBoost classifier.
 
-The data model and checks are based on how meter data management systems (MDMS) validate readings under India's RDSS smart metering programme: zero reads, negative energy, frozen registers, communication loss and so on.
+The data model and checks are based on how meter data management systems (MDMS) validate readings under India's RDSS smart metering programme: zero reads, negative energy, frozen registers, communication loss, voltage out of range and poor power factor.
 
 **Two steps:**
 
@@ -17,11 +17,12 @@ The data model and checks are based on how meter data management systems (MDMS) 
    - 100 consumers (60% residential, 25% commercial, 15% industrial) across 4 zones and 5 feeders
    - 15-minute readings for 90 days from 1 Oct 2024: **864,000 readings**
    - Each reading has energy (kWh), voltage, current and power factor, shaped by daily load curves and weekday/weekend patterns per consumer type, with a small standby floor so a healthy meter never reads exactly 0
-   - Anomalies injected into 3% of readings (25,920 rows), each labelled with its type
+   - Anomalies injected into 3% of readings (25,748 rows in the default run), each labelled with its type
 2. **Detect anomalies** (`src/anomaly_detector.py`)
    - Builds time, rolling and lag features per consumer
    - Runs rule-based checks, Isolation Forest and XGBoost
-   - Saves charts, a metrics file and a CSV of every flagged reading
+   - Reports how much of each anomaly type each method catches
+   - Saves charts, metrics and a CSV of every flagged reading
 
 ### Anomaly types
 
@@ -30,9 +31,12 @@ The data model and checks are based on how meter data management systems (MDMS) 
 | `spike` | Energy multiplied by 8 to 20 | Meter fault or tamper |
 | `zero_read` | Energy set to 0 | CT failure or communication problem |
 | `negative` | Energy made negative | Reversed connection or tamper |
-| `stuck` | Same value as the previous reading | Frozen meter register |
-| `communication_loss` | Energy set to missing | Head-end system did not receive the reading |
+| `stuck` | The meter's last good value repeated for 4 to 16 readings (1 to 4 hours) | Frozen meter register |
+| `communication_loss` | Energy missing for 4 to 16 readings in a row | Head-end system did not receive the readings |
 | `tamper` | Energy cut to 5 to 15% of normal | Under-reporting (theft) |
+| `voltage_sag` | Voltage set to 180 to 205 V | Weak supply or overloaded transformer |
+| `voltage_swell` | Voltage set to 255 to 275 V | Over-voltage on the feeder |
+| `low_pf` | Power factor set to 0.55 to 0.74 | Failed capacitor bank or inductive load |
 
 ---
 
@@ -45,6 +49,8 @@ Each rule marks a reading as suspect, mirroring MDMS billing validation:
 - Energy above 10 times the 24-hour rolling mean
 - Voltage outside 230 V ± 10% (below 207 V or above 253 V)
 - Power factor below 0.75
+- The same value repeated 3 or more times after the first (stuck register)
+- Missing reading (communication loss)
 
 ### 2. Isolation Forest (unsupervised)
 - scikit-learn `IsolationForest` with 200 trees and contamination set to 3%
@@ -64,7 +70,9 @@ Each rule marks a reading as suspect, mirroring MDMS billing validation:
 | `roll_mean_24h`, `roll_std_24h` | 24-hour (96-slot) rolling mean and standard deviation per consumer |
 | `dev_from_mean` | Z-score of the reading against its rolling mean |
 | `lag_1`, `lag_4` | Reading 15 minutes and 1 hour earlier |
+| `lag_96` | Reading at the same time the previous day |
 | `voltage_dev` | Distance from 230 V nominal |
+| `repeat_count` | How many readings in a row have repeated the same value |
 | `is_missing` | 1 when the reading never arrived (set before gaps are filled) |
 | `energy_kwh`, `voltage_v`, `current_a`, `power_factor` | Raw measurements |
 | `consumer_type_enc`, `zone_enc` | Encoded consumer type and zone |
@@ -106,10 +114,22 @@ From a run of the current code on the full 864,000 readings:
 
 | Method | Result |
 |---|---|
-| Rule-based checks | 10,894 readings flagged (1.26%) |
+| Rule-based checks | 22,585 readings flagged (2.61%), false alarms on 0.01% of normal readings |
 | Isolation Forest | 25,920 readings flagged (3.00%, set by the contamination setting) |
-| XGBoost (last 20% of the period) | ROC-AUC **0.975** · PR-AUC **0.850** · anomaly recall 0.82, precision 0.60 |
-| XGBoost, 5-fold time-series CV | ROC-AUC 0.969 ± 0.006 |
+| XGBoost (last 20% of the period) | ROC-AUC 0.999 · PR-AUC 0.989 · anomaly recall 0.98, precision 0.86 |
+| XGBoost, 5-fold time-series CV | ROC-AUC 0.999 ± 0.0004 |
+
+The headline scores are high because most faults are easy once the right check exists: a missing reading, a voltage out of range or a power factor below 0.75. The table below is more useful. It shows the share of each anomaly type that each method catches in the test period (`outputs/recall_by_type.csv`):
+
+| Anomaly type | Rules | Isolation Forest | XGBoost |
+|---|---|---|---|
+| `tamper` | 0% | 3% | **74%** |
+| `spike` | 56% | 36% | **90%** |
+| `stuck` | 80% | 4% | **100%** |
+| `voltage_swell` | 100% | 14% | 100% |
+| `voltage_sag`, `low_pf`, `negative`, `zero_read`, `communication_loss` | 100% | 3 to 9% | 100% |
+
+Rules handle every fault with a clear threshold. Their gaps are tampering, where energy drops but stays plausible, and spikes on meters whose rolling average is already high. That is where the supervised model adds the most. Isolation Forest catches few anomalies on its own, because most faults change only one value and look normal on every other feature.
 
 ### 📊 Outputs
 
@@ -121,6 +141,7 @@ From a run of the current code on the full 864,000 readings:
 | `outputs/02_model_results.png` | XGBoost confusion matrix, ROC curve and top 12 feature importances |
 | `outputs/03_anomaly_timeline.png` | 30 days of readings for one consumer, with anomalies and Isolation Forest scores |
 | `outputs/model_metrics.json` | Test ROC-AUC, PR-AUC and cross-validation mean and spread |
+| `outputs/recall_by_type.csv` | Share of each anomaly type caught by the rules, Isolation Forest and XGBoost |
 | `outputs/anomaly_report.csv` | Every reading flagged by the labels, the rules or Isolation Forest |
 
 `data/` and the files in `outputs/` are not committed. They are created when you run the scripts.
@@ -132,7 +153,7 @@ pip install pytest
 pytest
 ```
 
-The tests build a small 10-consumer, 14-day dataset and check that current stays consistent with energy after anomalies are injected, that only anomalies read zero, that missing readings are flagged, that the model is tested only on readings later than its training data, and that the full pipeline runs.
+The tests build a small 10-consumer, 14-day dataset and check that current stays consistent with energy after anomalies are injected, that only anomalies read zero, that stuck runs stay on one meter, that the anomaly rate and all nine types are present, that every rule fires on its fault type, that the model is tested only on readings later than its training data, and that the full pipeline runs.
 
 ---
 
@@ -165,10 +186,11 @@ The project mirrors AMI/MDMS analytics work:
 
 The data is synthetic, so some results reflect how it was generated rather than how real meters behave:
 
-- **Voltage and power factor stay in range.** Generated voltage stays roughly between 216 V and 245 V and power factor between 0.85 and 0.99, so the voltage and power factor rules never fire on this data.
-- **Anomalies are single readings.** Real faults such as a stuck register or a communication outage usually last hours or days; simulating runs of anomalies would make the task closer to field data.
+- **Labels are perfect.** Every injected fault is labelled. Real utility data has few confirmed labels, which is why the unsupervised and rule-based methods matter in practice.
+- **Faults are independent.** Real faults cluster by feeder, meter make and weather. Simulating that would make zone and feeder features more useful.
+- **Tampering is the hardest case.** A meter reading 5 to 15% of normal can look like a quiet day, so catching more of it needs longer history, such as comparing a meter against its own past weeks or against similar consumers.
 
-Planned: anomalies that touch voltage and power factor, multi-reading fault runs, and per-anomaly-type recall in the report.
+Ideas for next steps: per-consumer baselines over several weeks for tamper detection, and a feeder-level energy balance check that compares transformer readings with the sum of consumer meters.
 
 ---
 

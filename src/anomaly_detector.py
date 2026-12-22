@@ -6,7 +6,6 @@ Models used:
   1. Rule-based heuristics  (domain knowledge)
   2. Isolation Forest       (unsupervised ML)
   3. XGBoost Classifier     (supervised ML, uses injected labels)
-  4. Z-Score / IQR          (statistical baseline)
 
 Author: Ansh Singh
 """
@@ -17,13 +16,12 @@ import matplotlib.pyplot as plt
 import seaborn as sns
 import warnings, os, json
 
-from sklearn.ensemble         import IsolationForest, RandomForestClassifier
+from sklearn.ensemble         import IsolationForest
 from sklearn.preprocessing    import LabelEncoder, StandardScaler
 from sklearn.model_selection  import TimeSeriesSplit, cross_val_score
 from sklearn.pipeline         import make_pipeline
 from sklearn.metrics          import (classification_report, confusion_matrix,
-                                       roc_auc_score, roc_curve,
-                                       precision_recall_curve, average_precision_score)
+                                       roc_auc_score, roc_curve, average_precision_score)
 from xgboost import XGBClassifier
 
 warnings.filterwarnings("ignore")
@@ -65,6 +63,11 @@ def feature_engineering(df: pd.DataFrame) -> pd.DataFrame:
     df["lag_1"]  = grp.transform(lambda x: x.shift(1))
     df["lag_4"]  = grp.transform(lambda x: x.shift(4))   # 1 hour ago
     df["lag_96"] = grp.transform(lambda x: x.shift(96))  # same slot yesterday
+
+    # Repeated identical readings (a frozen register repeats its last value)
+    same = (df["energy_kwh"] == df["lag_1"]) & df["energy_kwh"].notna()
+    run_id = (~same).groupby(df["consumer_id"]).cumsum()
+    df["repeat_count"] = same.groupby([df["consumer_id"], run_id]).cumsum()
 
     # Deviation from rolling mean
     df["dev_from_mean"] = (df["energy_kwh"] - df["roll_mean_24h"]) / (df["roll_std_24h"] + 1e-6)
@@ -112,6 +115,12 @@ def rule_based_detection(df: pd.DataFrame) -> pd.DataFrame:
     # R5: Power factor too low
     df.loc[df["power_factor"] < 0.75, "rule_anomaly"] = 1
 
+    # R6: Stuck register (same value 3+ times in a row after the first)
+    df.loc[df["repeat_count"] >= 3, "rule_anomaly"] = 1
+
+    # R7: Missing reading (communication loss)
+    df.loc[df["is_missing"] == 1, "rule_anomaly"] = 1
+
     n = df["rule_anomaly"].sum()
     print(f"[Rule-Based]  Flagged {n:,} anomalies ({n/len(df)*100:.2f}%)")
     return df
@@ -125,7 +134,7 @@ FEATURES = [
     "energy_kwh", "voltage_v", "current_a", "power_factor",
     "hour", "day_of_week", "is_weekend", "time_slot",
     "roll_mean_24h", "roll_std_24h", "dev_from_mean",
-    "lag_1", "lag_4", "voltage_dev", "is_missing",
+    "lag_1", "lag_4", "lag_96", "voltage_dev", "is_missing", "repeat_count",
     "consumer_type_enc", "zone_enc",
 ]
 
@@ -222,6 +231,31 @@ def xgboost_detection(df: pd.DataFrame):
     return xgb, scaler, X_test, y_test, y_pred, y_proba, X
 
 
+def recall_by_type(df: pd.DataFrame, test_index, y_pred) -> pd.DataFrame:
+    """
+    Share of each anomaly type that each method catches, on the test period.
+    Shows which faults the rules handle well and where the models add value.
+    """
+    test = df.loc[test_index, ["anomaly_type", "rule_anomaly", "iso_anomaly"]].copy()
+    test["xgb_anomaly"] = y_pred
+    anomalies = test[test["anomaly_type"] != "normal"]
+    table = (anomalies.groupby("anomaly_type")
+             .agg(count=("anomaly_type", "size"),
+                  rules_recall=("rule_anomaly", "mean"),
+                  isolation_forest_recall=("iso_anomaly", "mean"),
+                  xgboost_recall=("xgb_anomaly", "mean"))
+             .round(3)
+             .sort_values("xgboost_recall"))
+    false_alarm = test[test["anomaly_type"] == "normal"][
+        ["rule_anomaly", "iso_anomaly", "xgb_anomaly"]].mean().round(4)
+    table.to_csv("outputs/recall_by_type.csv")
+    print("\n[Recall by anomaly type — test period]")
+    print(table.to_string())
+    print(f"  False-alarm rate on normal readings: rules {false_alarm['rule_anomaly']:.2%}, "
+          f"Isolation Forest {false_alarm['iso_anomaly']:.2%}, XGBoost {false_alarm['xgb_anomaly']:.2%}")
+    return table
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 #  5. VISUALISATIONS
 # ══════════════════════════════════════════════════════════════════════════════
@@ -252,7 +286,7 @@ def plot_eda(df: pd.DataFrame):
     axes[0, 2].bar(anom.index, anom.values, color="salmon", edgecolor="black")
     axes[0, 2].set_title("Injected Anomaly Type Distribution")
     axes[0, 2].set_xlabel("Type")
-    axes[0, 2].tick_params(axis="x", rotation=25)
+    axes[0, 2].tick_params(axis="x", rotation=35)
 
     # 4. Correlation heatmap
     corr_cols = ["energy_kwh", "voltage_v", "current_a", "power_factor",
@@ -363,6 +397,7 @@ def main():
     df = isolation_forest_detection(df)
 
     xgb_model, scaler, X_test, y_test, y_pred, y_proba, X_full = xgboost_detection(df)
+    recall_by_type(df, X_test.index, y_pred)
 
     print("\nGenerating visualisations...")
     plot_eda(df)

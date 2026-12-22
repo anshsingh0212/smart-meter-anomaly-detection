@@ -58,42 +58,81 @@ def weekend_factor(weekday: int, dtype: str) -> float:
     return 1.0
 
 
-def inject_anomalies(df: pd.DataFrame) -> pd.DataFrame:
-    """Inject 6 types of anomalies used in real AMI systems."""
-    anomaly_idx = np.random.choice(df.index, size=int(len(df) * ANOMALY_RATE), replace=False)
+ANOMALY_TYPES = [
+    "spike", "zero_read", "negative", "stuck", "communication_loss", "tamper",
+    "voltage_sag", "voltage_swell", "low_pf",
+]
+# Faults that last a while in the field: a frozen register or a lost link
+# usually spans hours, so these run over 4 to 16 consecutive readings.
+RUN_TYPES = {"stuck", "communication_loss"}
+RUN_LENGTH = (4, 16)
 
-    anomaly_types = ["spike", "zero_read", "negative", "stuck", "communication_loss", "tamper"]
+
+def inject_anomalies(df: pd.DataFrame) -> pd.DataFrame:
+    """Inject 9 types of anomalies used in real AMI systems, ANOMALY_RATE of readings in all."""
+    target = int(len(df) * ANOMALY_RATE)
+    candidates = np.random.permutation(df.index)
+
     df["anomaly_type"] = "normal"
     df["is_anomaly"]   = 0
+    touched = []
 
-    for idx in anomaly_idx:
-        atype = np.random.choice(anomaly_types)
-        df.at[idx, "anomaly_type"] = atype
-        df.at[idx, "is_anomaly"]   = 1
+    for start in candidates:
+        if len(touched) >= target:
+            break
+        atype = np.random.choice(ANOMALY_TYPES)
+        if df.at[start, "is_anomaly"]:
+            continue                      # already part of an earlier fault run
+        cid = df.at[start, "consumer_id"]
 
-        if atype == "spike":
-            df.at[idx, "energy_kwh"] *= np.random.uniform(8, 20)
-        elif atype == "zero_read":
-            df.at[idx, "energy_kwh"] = 0.0
-        elif atype == "negative":
-            df.at[idx, "energy_kwh"] = -abs(df.at[idx, "energy_kwh"])
-        elif atype == "stuck":
-            # same value as this meter's previous reading (frozen register)
-            same_meter = idx > 0 and df.at[idx - 1, "consumer_id"] == df.at[idx, "consumer_id"]
-            if same_meter:
-                df.at[idx, "energy_kwh"] = round(df.at[idx - 1, "energy_kwh"], 4)
-        elif atype == "communication_loss":
-            df.at[idx, "energy_kwh"] = np.nan
-        elif atype == "tamper":
-            df.at[idx, "energy_kwh"] *= np.random.uniform(0.05, 0.15)
+        if atype in RUN_TYPES:
+            length = np.random.randint(RUN_LENGTH[0], RUN_LENGTH[1] + 1)
+            run = [i for i in range(start, min(start + length, len(df)))
+                   if df.at[i, "consumer_id"] == cid]
+        else:
+            run = [start]
+
+        if atype == "stuck":
+            # frozen register: repeat this meter's last good reading
+            if start == 0 or df.at[start - 1, "consumer_id"] != cid:
+                continue                  # no earlier reading on this meter to freeze
+            frozen = round(df.at[start - 1, "energy_kwh"], 4)
+
+        for idx in run[: target - len(touched)]:
+            df.at[idx, "anomaly_type"] = atype
+            df.at[idx, "is_anomaly"]   = 1
+            touched.append(idx)
+            apply_anomaly(df, idx, atype, frozen if atype == "stuck" else None)
 
     # Keep current consistent with the (now altered) energy. Otherwise the
     # energy/current mismatch alone gives every anomaly away to the model.
-    df.loc[anomaly_idx, "current_a"] = (
-        df.loc[anomaly_idx, "energy_kwh"] / (230 * 0.25 / 1000)
+    df.loc[touched, "current_a"] = (
+        df.loc[touched, "energy_kwh"] / (230 * 0.25 / 1000)
     ).round(3)
 
     return df
+
+
+def apply_anomaly(df: pd.DataFrame, idx: int, atype: str, frozen=None) -> None:
+    """Change one reading to look like the given fault."""
+    if atype == "spike":
+        df.at[idx, "energy_kwh"] *= np.random.uniform(8, 20)
+    elif atype == "zero_read":
+        df.at[idx, "energy_kwh"] = 0.0
+    elif atype == "negative":
+        df.at[idx, "energy_kwh"] = -abs(df.at[idx, "energy_kwh"])
+    elif atype == "stuck":
+        df.at[idx, "energy_kwh"] = frozen
+    elif atype == "communication_loss":
+        df.at[idx, "energy_kwh"] = np.nan
+    elif atype == "tamper":
+        df.at[idx, "energy_kwh"] *= np.random.uniform(0.05, 0.15)
+    elif atype == "voltage_sag":      # supply below 230 V - 10%
+        df.at[idx, "voltage_v"] = round(np.random.uniform(180, 205), 2)
+    elif atype == "voltage_swell":    # supply above 230 V + 10%
+        df.at[idx, "voltage_v"] = round(np.random.uniform(255, 275), 2)
+    elif atype == "low_pf":           # poor power factor, e.g. failed capacitor bank
+        df.at[idx, "power_factor"] = round(np.random.uniform(0.55, 0.74), 3)
 
 
 # ── MAIN GENERATOR ────────────────────────────────────────────────────────────
