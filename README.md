@@ -125,6 +125,15 @@ From a run of the current code on the full 864,000 readings:
 
 `data/` and the files in `outputs/` are not committed. They are created when you run the scripts.
 
+### 🧪 Tests
+
+```bash
+pip install pytest
+pytest
+```
+
+The tests build a small 10-consumer, 14-day dataset and check that current stays consistent with energy after anomalies are injected, that only anomalies read zero, that missing readings are flagged, that the model is tested only on readings later than its training data, and that the full pipeline runs.
+
 ---
 
 ## 🏗️ Project structure
@@ -160,15 +169,6 @@ The data is synthetic, so some results reflect how it was generated rather than 
 - **Anomalies are single readings.** Real faults such as a stuck register or a communication outage usually last hours or days; simulating runs of anomalies would make the task closer to field data.
 
 Planned: anomalies that touch voltage and power factor, multi-reading fault runs, and per-anomaly-type recall in the report.
-
-### 🧪 Tests
-
-```bash
-pip install pytest
-pytest
-```
-
-The tests build a small 10-consumer, 14-day dataset and check that current stays consistent with energy after anomalies are injected, that only anomalies read zero, that missing readings are flagged, that the model is tested only on readings later than its training data, and that the full pipeline runs.
 
 ---
 
