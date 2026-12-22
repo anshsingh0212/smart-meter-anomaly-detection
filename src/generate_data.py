@@ -18,6 +18,7 @@ N_CONSUMERS     = 100
 DAYS            = 90
 INTERVAL_MIN    = 15
 ANOMALY_RATE    = 0.03   # 3 % of readings are anomalous
+MIN_LOAD_KWH    = 0.01   # standby load floor, so a healthy meter never reads exactly 0
 
 CONSUMER_TYPES  = {
     "residential": 0.60,
@@ -77,12 +78,20 @@ def inject_anomalies(df: pd.DataFrame) -> pd.DataFrame:
         elif atype == "negative":
             df.at[idx, "energy_kwh"] = -abs(df.at[idx, "energy_kwh"])
         elif atype == "stuck":
-            # same value repeated — handled during EDA as duplicate detection
-            df.at[idx, "energy_kwh"] = round(df.at[idx - 1, "energy_kwh"] if idx > 0 else 0.35, 4)
+            # same value as this meter's previous reading (frozen register)
+            same_meter = idx > 0 and df.at[idx - 1, "consumer_id"] == df.at[idx, "consumer_id"]
+            if same_meter:
+                df.at[idx, "energy_kwh"] = round(df.at[idx - 1, "energy_kwh"], 4)
         elif atype == "communication_loss":
             df.at[idx, "energy_kwh"] = np.nan
         elif atype == "tamper":
             df.at[idx, "energy_kwh"] *= np.random.uniform(0.05, 0.15)
+
+    # Keep current consistent with the (now altered) energy. Otherwise the
+    # energy/current mismatch alone gives every anomaly away to the model.
+    df.loc[anomaly_idx, "current_a"] = (
+        df.loc[anomaly_idx, "energy_kwh"] / (230 * 0.25 / 1000)
+    ).round(3)
 
     return df
 
@@ -123,7 +132,7 @@ def generate_readings(consumers: pd.DataFrame) -> pd.DataFrame:
         ts = start
         while ts < start + timedelta(days=DAYS):
             factor = time_of_day_factor(ts.hour, ctype) * weekend_factor(ts.weekday(), ctype)
-            energy = max(0, np.random.normal(mean * factor, std))
+            energy = max(MIN_LOAD_KWH, np.random.normal(mean * factor, std))
 
             records.append({
                 "consumer_id"  : cid,

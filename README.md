@@ -16,7 +16,7 @@ The data model and checks are based on how meter data management systems (MDMS) 
 1. **Generate synthetic AMI data** (`src/generate_data.py`)
    - 100 consumers (60% residential, 25% commercial, 15% industrial) across 4 zones and 5 feeders
    - 15-minute readings for 90 days from 1 Oct 2024: **864,000 readings**
-   - Each reading has energy (kWh), voltage, current and power factor, shaped by daily load curves and weekday/weekend patterns per consumer type
+   - Each reading has energy (kWh), voltage, current and power factor, shaped by daily load curves and weekday/weekend patterns per consumer type, with a small standby floor so a healthy meter never reads exactly 0
    - Anomalies injected into 3% of readings (25,920 rows), each labelled with its type
 2. **Detect anomalies** (`src/anomaly_detector.py`)
    - Builds time, rolling and lag features per consumer
@@ -52,9 +52,9 @@ Each rule marks a reading as suspect, mirroring MDMS billing validation:
 - Gives every reading an anomaly score, plotted against a 97th-percentile threshold
 
 ### 3. XGBoost classifier (supervised)
-- Trained on the injected labels with an 80/20 stratified split
+- Trained on the injected labels with a time-based split: the first 80% of the period for training, the last 20% for testing
 - Class imbalance handled with `scale_pos_weight`
-- Reports a classification report, ROC-AUC and PR-AUC on the test set, plus 5-fold cross-validated ROC-AUC
+- Reports a classification report, ROC-AUC and PR-AUC on the test set, plus 5-fold time-series cross-validated ROC-AUC (each fold trains on the past only)
 
 ### ⚙️ Features
 
@@ -65,6 +65,7 @@ Each rule marks a reading as suspect, mirroring MDMS billing validation:
 | `dev_from_mean` | Z-score of the reading against its rolling mean |
 | `lag_1`, `lag_4` | Reading 15 minutes and 1 hour earlier |
 | `voltage_dev` | Distance from 230 V nominal |
+| `is_missing` | 1 when the reading never arrived (set before gaps are filled) |
 | `energy_kwh`, `voltage_v`, `current_a`, `power_factor` | Raw measurements |
 | `consumer_type_enc`, `zone_enc` | Encoded consumer type and zone |
 
@@ -99,6 +100,17 @@ Run both scripts from the repository root, because they use relative paths. The 
 
 **Configuration:** no environment variables are needed. The number of consumers, days, interval length and anomaly rate are constants at the top of `src/generate_data.py`.
 
+### 📈 Results
+
+From a run of the current code on the full 864,000 readings:
+
+| Method | Result |
+|---|---|
+| Rule-based checks | 10,894 readings flagged (1.26%) |
+| Isolation Forest | 25,920 readings flagged (3.00%, set by the contamination setting) |
+| XGBoost (last 20% of the period) | ROC-AUC **0.975** · PR-AUC **0.850** · anomaly recall 0.82, precision 0.60 |
+| XGBoost, 5-fold time-series CV | ROC-AUC 0.969 ± 0.006 |
+
 ### 📊 Outputs
 
 | File | Contents |
@@ -122,6 +134,8 @@ smart-meter-anomaly-detection/
 ├── src/
 │   ├── generate_data.py      # synthetic AMI data generator
 │   └── anomaly_detector.py   # features, rules, Isolation Forest, XGBoost, charts
+├── tests/
+│   └── test_pipeline.py      # generator and detector tests (pytest)
 ├── requirements.txt
 └── README.md
 ```
@@ -142,13 +156,19 @@ The project mirrors AMI/MDMS analytics work:
 
 The data is synthetic, so some results reflect how it was generated rather than how real meters behave:
 
-- **Current is not updated when an anomaly is injected.** `current_a` keeps its original value while `energy_kwh` changes, so the classifier can spot most anomalies from that mismatch alone. Recomputing current after injection, or dropping it as a feature, would give a more honest score.
 - **Voltage and power factor stay in range.** Generated voltage stays roughly between 216 V and 245 V and power factor between 0.85 and 0.99, so the voltage and power factor rules never fire on this data.
-- **Normal readings can be zero.** Low night-time residential load is clipped at zero, so the zero-read rule also flags many normal readings.
-- **Missing readings are filled with the median** before modelling, which hides most `communication_loss` cases from the models.
-- **The train/test split is random**, so neighbouring readings from the same consumer land in both sets. A time-based split would better match live use.
+- **Anomalies are single readings.** Real faults such as a stuck register or a communication outage usually last hours or days; simulating runs of anomalies would make the task closer to field data.
 
-Planned: fix the points above, evaluate on a time-based split, and add unit tests for the generator and rules.
+Planned: anomalies that touch voltage and power factor, multi-reading fault runs, and per-anomaly-type recall in the report.
+
+### 🧪 Tests
+
+```bash
+pip install pytest
+pytest
+```
+
+The tests build a small 10-consumer, 14-day dataset and check that current stays consistent with energy after anomalies are injected, that only anomalies read zero, that missing readings are flagged, that the model is tested only on readings later than its training data, and that the full pipeline runs.
 
 ---
 

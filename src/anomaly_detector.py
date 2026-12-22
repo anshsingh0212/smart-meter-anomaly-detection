@@ -19,7 +19,8 @@ import warnings, os, json
 
 from sklearn.ensemble         import IsolationForest, RandomForestClassifier
 from sklearn.preprocessing    import LabelEncoder, StandardScaler
-from sklearn.model_selection  import train_test_split, StratifiedKFold, cross_val_score
+from sklearn.model_selection  import TimeSeriesSplit, cross_val_score
+from sklearn.pipeline         import make_pipeline
 from sklearn.metrics          import (classification_report, confusion_matrix,
                                        roc_auc_score, roc_curve,
                                        precision_recall_curve, average_precision_score)
@@ -47,7 +48,7 @@ def feature_engineering(df: pd.DataFrame) -> pd.DataFrame:
 
     # Temporal
     df["hour"]        = df["timestamp"].dt.hour
-    df["day_of_week"] = df["timestamp"].dt.dayofweek
+    df["day_of_week"] = df["timestamp"].dt.day_of_week
     df["month"]       = df["timestamp"].dt.month
     df["is_weekend"]  = (df["day_of_week"] >= 5).astype(int)
     df["time_slot"]   = (df["hour"] * 4 + df["timestamp"].dt.minute // 15)  # 0-95
@@ -70,6 +71,9 @@ def feature_engineering(df: pd.DataFrame) -> pd.DataFrame:
 
     # Voltage deviation
     df["voltage_dev"] = abs(df["voltage_v"] - 230)
+
+    # Flag missing readings before filling, so communication loss stays visible
+    df["is_missing"] = df["energy_kwh"].isna().astype(int)
 
     # Fill NaNs from rolling/lag
     df.fillna(df.median(numeric_only=True), inplace=True)
@@ -121,7 +125,7 @@ FEATURES = [
     "energy_kwh", "voltage_v", "current_a", "power_factor",
     "hour", "day_of_week", "is_weekend", "time_slot",
     "roll_mean_24h", "roll_std_24h", "dev_from_mean",
-    "lag_1", "lag_4", "voltage_dev",
+    "lag_1", "lag_4", "voltage_dev", "is_missing",
     "consumer_type_enc", "zone_enc",
 ]
 
@@ -154,13 +158,16 @@ def isolation_forest_detection(df: pd.DataFrame) -> pd.DataFrame:
 # ══════════════════════════════════════════════════════════════════════════════
 
 def xgboost_detection(df: pd.DataFrame):
-    df = df.copy()
+    # Time-based split: train on the first 80% of the period, test on the
+    # last 20%. A random split would put neighbouring readings, which share
+    # rolling and lag features, on both sides and inflate the score.
+    df = df.sort_values("timestamp", kind="stable")
     X = df[FEATURES].fillna(0)
     y = df["is_anomaly"]
 
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=0.2, random_state=42, stratify=y
-    )
+    cut = int(len(df) * 0.8)
+    X_train, X_test = X.iloc[:cut], X.iloc[cut:]
+    y_train, y_test = y.iloc[:cut], y.iloc[cut:]
 
     scaler = StandardScaler()
     X_train_s = scaler.fit_transform(X_train)
@@ -168,20 +175,21 @@ def xgboost_detection(df: pd.DataFrame):
 
     scale_pos_weight = (y_train == 0).sum() / (y_train == 1).sum()
 
-    xgb = XGBClassifier(
-        n_estimators=300,
-        max_depth=6,
-        learning_rate=0.05,
-        subsample=0.8,
-        colsample_bytree=0.8,
-        scale_pos_weight=scale_pos_weight,
-        eval_metric="logloss",
-        random_state=42,
-        verbosity=0,
-    )
-    xgb.fit(X_train_s, y_train,
-            eval_set=[(X_test_s, y_test)],
-            verbose=False)
+    def make_xgb():
+        return XGBClassifier(
+            n_estimators=300,
+            max_depth=6,
+            learning_rate=0.05,
+            subsample=0.8,
+            colsample_bytree=0.8,
+            scale_pos_weight=scale_pos_weight,
+            eval_metric="logloss",
+            random_state=42,
+            verbosity=0,
+        )
+
+    xgb = make_xgb()
+    xgb.fit(X_train_s, y_train)
 
     y_pred  = xgb.predict(X_test_s)
     y_proba = xgb.predict_proba(X_test_s)[:, 1]
@@ -194,11 +202,12 @@ def xgboost_detection(df: pd.DataFrame):
     print(f"  ROC-AUC : {roc_auc:.4f}")
     print(f"  PR-AUC  : {pr_auc:.4f}")
 
-    # Cross-validation
-    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
-    cv_scores = cross_val_score(xgb, scaler.fit_transform(X), y,
-                                 cv=cv, scoring="roc_auc", n_jobs=-1)
-    print(f"  5-Fold CV ROC-AUC: {cv_scores.mean():.4f} ± {cv_scores.std():.4f}")
+    # Time-series cross-validation (each fold trains on the past only);
+    # the scaler sits inside the pipeline so it is fit on training folds only
+    cv = TimeSeriesSplit(n_splits=5)
+    cv_scores = cross_val_score(make_pipeline(StandardScaler(), make_xgb()), X, y,
+                                cv=cv, scoring="roc_auc", n_jobs=-1)
+    print(f"  5-fold time-series CV ROC-AUC: {cv_scores.mean():.4f} ± {cv_scores.std():.4f}")
 
     # Save metrics
     metrics = {
