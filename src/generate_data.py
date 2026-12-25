@@ -84,6 +84,9 @@ def inject_anomalies(df: pd.DataFrame) -> pd.DataFrame:
         elif atype == "tamper":
             df.at[idx, "energy_kwh"] *= np.random.uniform(0.05, 0.15)
 
+    # P=VI, from the recorded energy so current can't reveal the pre-anomaly value
+    df["current_a"] = (df["energy_kwh"].abs() / (230 * 0.25 / 1000)).round(3)
+
     return df
 
 
@@ -130,7 +133,6 @@ def generate_readings(consumers: pd.DataFrame) -> pd.DataFrame:
                 "timestamp"    : ts,
                 "energy_kwh"   : round(energy, 4),
                 "voltage_v"    : round(np.random.normal(230, 3), 2),
-                "current_a"    : round(energy / (230 * 0.25 / 1000), 3),  # P=VI
                 "power_factor" : round(np.random.uniform(0.85, 0.99), 3),
                 "consumer_type": ctype,
                 "zone"         : cons["zone"],
