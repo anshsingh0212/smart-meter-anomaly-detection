@@ -1,130 +1,188 @@
-# 🔌 Smart Meter Anomaly Detection System
+# 🔌 Smart Meter Anomaly Detection
 
-> **End-to-end ML pipeline for detecting anomalies in AMI smart meter data**
-> Simulates real-world MDMS/HES data at 15-minute intervals for 100 consumers over 90 days
+> Finding tampering, meter faults and communication loss in **864,000 smart meter
+> readings** by comparing three approaches: utility rules, Isolation Forest and XGBoost.
+
+![Python](https://img.shields.io/badge/Python-3776AB?style=flat&logo=python&logoColor=white)
+![pandas](https://img.shields.io/badge/pandas-150458?style=flat&logo=pandas&logoColor=white)
+![scikit-learn](https://img.shields.io/badge/scikit--learn-F7931E?style=flat&logo=scikit-learn&logoColor=white)
+![XGBoost](https://img.shields.io/badge/XGBoost-006ACC?style=flat)
 
 ---
 
-## 📋 Overview
+## 📌 Table of contents
+- [What this project does](#-what-this-project-does)
+- [Results at a glance](#-results-at-a-glance)
+- [Architecture](#-architecture)
+- [The dataset](#-the-dataset)
+- [Detection methods](#-detection-methods)
+- [Results in detail](#-results-in-detail)
+- [Run it yourself](#-run-it-yourself)
+- [Project structure](#-project-structure)
+- [Limitations](#-limitations)
 
-This project builds a production-style anomaly detection pipeline for smart electricity meters (AMI/MDMS systems), inspired by real-world work on India's RDSS smart metering infrastructure.
+---
 
-The pipeline processes **100,000+ smart meter readings** and detects 6 types of anomalies:
+## 🎯 What this project does
 
-| Anomaly Type | Description | Real-world Impact |
+Smart meters send a reading every 15 minutes. A small share of those readings is wrong
+because of tampering, a faulty meter or a lost connection, and each one can turn into a
+billing error or lost revenue.
+
+This project:
+
+1. **Generates** 90 days of 15-minute readings for 100 consumers, with six kinds of anomaly injected and labelled.
+2. **Engineers** time, rolling-window and lag features for each consumer.
+3. **Detects** anomalies with three methods, from simple rules to supervised ML.
+4. **Reports** metrics, charts and a CSV of every flagged reading.
+
+The scenario is modelled on AMI/MDMS validation work under India's RDSS smart metering
+programme. All data is synthetic.
+
+---
+
+## 📊 Results at a glance
+
+| Method | Needs labels? | Precision | Recall |
+|---|:-:|--:|--:|
+| Rule engine | No | 0.32 | 0.43 |
+| Isolation Forest | No | 0.07 | 0.07 |
+| **XGBoost** | Yes | **0.96** | **0.91** |
+
+XGBoost scores **ROC-AUC 0.994** and **PR-AUC 0.954** on a held-out 20% test set, with a
+5-fold cross-validated ROC-AUC of 0.994 ± 0.001. The other two methods are scored on the
+full dataset.
+
+![Model results](assets/model_results.png)
+
+---
+
+## 🏗 Architecture
+
+```mermaid
+flowchart LR
+    A[generate_data.py<br/>864k labelled readings] --> B[Feature engineering<br/>time · rolling · lag]
+    B --> C[Rule engine]
+    B --> D[Isolation Forest]
+    B --> E[XGBoost]
+    C --> F[anomaly_report.csv]
+    D --> F
+    E --> G[model_metrics.json<br/>charts]
+```
+
+---
+
+## 🗂 The dataset
+
+`src/generate_data.py` creates residential, commercial and industrial consumers, each with
+a realistic daily and weekend load curve. 3% of readings (25,920) are then turned into
+anomalies:
+
+| Type | What is injected | What it looks like in the field |
 |---|---|---|
-| `spike` | Sudden consumption surge (8–20× normal) | Possible tamper / meter fault |
-| `zero_read` | Zero energy reading | Communication loss / CT failure |
-| `negative` | Negative consumption | Meter reversal / tamper |
-| `stuck` | Repeated identical readings | Frozen meter register |
-| `communication_loss` | Missing/null readings | HES communication failure |
-| `tamper` | Severely under-reported usage | Revenue loss (theft) |
+| `spike` | 8–20× normal usage | Meter fault or tampering |
+| `zero_read` | Reading set to 0 | CT failure or supply loss |
+| `negative` | Sign flipped | Reversed meter |
+| `stuck` | Previous reading repeated | Frozen register |
+| `communication_loss` | Reading missing | HES communication failure |
+| `tamper` | 5–15% of true usage | Theft |
+
+![Exploratory analysis](assets/eda.png)
 
 ---
 
-## 🏗️ Architecture
+## 🔍 Detection methods
 
-```
-data/
-├── consumers.csv               ← Consumer master (type, zone, feeder)
-└── smart_meter_readings.csv    ← 15-min interval readings (100 consumers × 90 days)
+**1. Rule engine.** Flags negative readings, zero readings, usage above 10× the 24-hour
+rolling mean, voltage outside ±10% of 230 V, and power factor below 0.75. It is instant and
+easy to explain.
 
-src/
-├── generate_data.py            ← Synthetic AMI data generator
-└── anomaly_detector.py         ← Full detection pipeline
+**2. Isolation Forest.** 200 trees, contamination set to 3%. It needs no labels.
 
-outputs/
-├── 01_eda.png                  ← EDA visualisations
-├── 02_model_results.png        ← ROC, confusion matrix, feature importance
-├── 03_anomaly_timeline.png     ← Per-consumer anomaly timeline
-├── anomaly_report.csv          ← Flagged anomalies report
-└── model_metrics.json          ← Saved performance metrics
-```
+**3. XGBoost.** 300 trees, depth 6, with `scale_pos_weight` to handle the 3% class
+imbalance.
 
----
-
-## 🤖 Models Used
-
-### 1. Rule-Based Heuristics (Domain Knowledge)
-- Negative readings, zero reads, voltage out of range (±10%), PF < 0.75, spike > 10× rolling mean
-- Fast, interpretable, zero latency — mirrors checks used in real MDMS billing validation
-
-### 2. Isolation Forest (Unsupervised ML)
-- No labels required — ideal for real-world deployment where labeled anomalies are scarce
-- Uses 200 trees with contamination = 3%
-- Features: energy, voltage, rolling stats, temporal features
-
-### 3. XGBoost Classifier (Supervised ML)
-- Trained on labeled anomalies with `scale_pos_weight` to handle class imbalance
-- 5-fold cross-validation
-- Typically achieves **ROC-AUC > 0.97**, **PR-AUC > 0.85**
-
----
-
-## ⚙️ Feature Engineering
-
-| Feature | Description |
+| Main features | Meaning |
 |---|---|
-| `roll_mean_24h` | 24-hour rolling average energy |
-| `roll_std_24h` | 24-hour rolling standard deviation |
-| `dev_from_mean` | Z-score deviation from rolling mean |
-| `lag_1`, `lag_4`, `lag_96` | Lag features (15-min, 1-hr, 1-day) |
-| `time_slot` | 15-min slot index (0–95) |
-| `is_weekend` | Weekend flag |
-| `voltage_dev` | Absolute deviation from 230V nominal |
+| `roll_mean_24h`, `roll_std_24h` | Consumer's rolling 24-hour average and spread |
+| `dev_from_mean` | Distance from that average, in standard deviations |
+| `lag_1`, `lag_4` | Reading 15 minutes and 1 hour earlier |
+| `hour`, `time_slot`, `is_weekend` | Position in the daily and weekly cycle |
+| `voltage_dev`, `current_a`, `power_factor` | Electrical measurements |
 
 ---
 
-## 🚀 Quick Start
+## 📈 Results in detail
+
+Share of each anomaly type caught:
+
+| Type | Rules | Isolation Forest | XGBoost |
+|---|--:|--:|--:|
+| `negative` | 100% | 6% | 98% |
+| `zero_read` | 100% | 4% | 98% |
+| `spike` | 57% | 23% | 97% |
+| `communication_loss` | 0% | 2% | 100% |
+| `tamper` | 3% | 4% | 97% |
+| `stuck` | 4% | 3% | 56% |
+
+**What this shows**
+
+- **Rules are perfect for what they describe and blind to the rest.** They catch every
+  negative and zero reading but almost no tampering. Their false alarms come from genuine
+  zero readings at low-load hours.
+- **Isolation Forest is a poor fit here.** At 3% contamination it does little better than
+  chance, because most of these anomalies are only odd *for that consumer at that time*.
+- **Stuck readings are the hardest.** One repeated value looks like a normal reading, so
+  XGBoost finds only about half of them.
+
+![Anomaly timeline for one consumer](assets/anomaly_timeline.png)
+
+---
+
+## ▶️ Run it yourself
 
 ```bash
-# 1. Clone the repo
-git clone https://github.com/<your-username>/smart-meter-anomaly-detection.git
+git clone https://github.com/anshsingh0212/smart-meter-anomaly-detection.git
 cd smart-meter-anomaly-detection
-
-# 2. Install dependencies
 pip install -r requirements.txt
 
-# 3. Generate synthetic smart meter data
-python src/generate_data.py
-
-# 4. Run the full anomaly detection pipeline
-python src/anomaly_detector.py
+python src/generate_data.py       # about 15 seconds
+python src/anomaly_detector.py    # about 1–2 minutes
 ```
 
-Outputs will be saved in `outputs/`.
+Results are written to `outputs/`. The random seed is fixed, so your numbers should closely
+match the ones above.
 
 ---
 
-## 📊 Sample Results
+## 📁 Project structure
 
 ```
-[Rule-Based]       Flagged ~3,200 anomalies  (3.3%)
-[Isolation Forest] Flagged ~2,880 anomalies  (3.0%)
-[XGBoost]          ROC-AUC: 0.974  |  PR-AUC: 0.871
-                   5-Fold CV ROC-AUC: 0.971 ± 0.003
+smart-meter-anomaly-detection/
+├── src/
+│   ├── generate_data.py       # synthetic readings with labelled anomalies
+│   └── anomaly_detector.py    # features, three detectors, charts, report
+├── assets/                    # charts used in this README
+├── requirements.txt
+├── data/                      # created by generate_data.py (not committed)
+└── outputs/                   # created by anomaly_detector.py (not committed)
 ```
 
 ---
 
-## 🏢 Real-World Context
+## ⚠️ Limitations
 
-This project is modelled on AMI/MDMS analytics work at scale:
-- **Block load profiling** at 15-min granularity (standard in RDSS/MDMS systems)
-- **SLA monitoring** patterns for meter communication uptime
-- **Billing validation** logic (zero reads, negative energy) used in SAT testing
-- **Consumer segmentation** by type and feeder for root cause analysis
-
----
-
-## 🛠️ Tech Stack
-
-`Python` · `Pandas` · `NumPy` · `Scikit-learn` · `XGBoost` · `Matplotlib` · `Seaborn`
+- **Synthetic data flatters the model.** `current_a` is calculated before the anomaly is
+  injected, so a mismatch between current and energy gives many anomalies away. Without
+  that feature, PR-AUC falls from 0.95 to 0.81 and precision from 0.96 to 0.36.
+- **The train/test split is random.** Splitting by time instead (train on the first 80%,
+  test on the last 20%) gives a similar PR-AUC of 0.945.
+- **Anomalies are single readings.** Real tampering and frozen meters last for hours or
+  days.
 
 ---
 
 ## 👤 Author
 
-**Ansh Singh**
-Electrical Engineer | Smart Metering & Data Analytics
+**Ansh Singh** · Electrical Engineer, Smart Metering & Data Analytics
 [LinkedIn](https://linkedin.com/in/anshsingh-data) · [Email](mailto:anshsingh2022@gmail.com)
