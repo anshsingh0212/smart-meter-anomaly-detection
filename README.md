@@ -139,7 +139,7 @@ Share of each anomaly type caught:
 
 ---
 
-## ▶️ Run it yourself
+## 🚀 Run it yourself
 
 ```bash
 git clone https://github.com/anshsingh0212/smart-meter-anomaly-detection.git
@@ -170,7 +170,7 @@ smart-meter-anomaly-detection/
 
 ---
 
-## ⚠️ Limitations
+## 🚧 Limitations
 
 - **Synthetic data flatters the model.** `current_a` is calculated before the anomaly is
   injected, so a mismatch between current and energy gives many anomalies away. Without
