@@ -46,11 +46,12 @@ programme. All data is synthetic.
 | Method | Needs labels? | Precision | Recall |
 |---|:-:|--:|--:|
 | Rule engine | No | 0.32 | 0.43 |
-| Isolation Forest | No | 0.07 | 0.07 |
-| **XGBoost** | Yes | **0.96** | **0.91** |
+| Isolation Forest | No | 0.11 | 0.11 |
+| **XGBoost** (default 0.5 cut-off) | Yes | 0.36 | **0.84** |
+| **XGBoost** (0.9 cut-off) | Yes | **0.86** | 0.73 |
 
-XGBoost scores **ROC-AUC 0.994** and **PR-AUC 0.954** on a held-out 20% test set, with a
-5-fold cross-validated ROC-AUC of 0.994 ± 0.001. The other two methods are scored on the
+XGBoost scores **ROC-AUC 0.972** and **PR-AUC 0.815** on a held-out 20% test set, with a
+5-fold cross-validated ROC-AUC of 0.972 ± 0.001. The other two methods are scored on the
 full dataset.
 
 ![Model results](assets/model_results.png)
@@ -114,26 +115,28 @@ imbalance.
 
 ## 📈 Results in detail
 
-Share of each anomaly type caught:
+Share of each anomaly type caught (XGBoost at the default 0.5 cut-off):
 
 | Type | Rules | Isolation Forest | XGBoost |
 |---|--:|--:|--:|
-| `negative` | 100% | 6% | 98% |
-| `zero_read` | 100% | 4% | 98% |
-| `spike` | 57% | 23% | 97% |
-| `communication_loss` | 0% | 2% | 100% |
-| `tamper` | 3% | 4% | 97% |
-| `stuck` | 4% | 3% | 56% |
+| `negative` | 100% | 6% | 100% |
+| `zero_read` | 100% | 3% | 100% |
+| `spike` | 57% | 53% | 98% |
+| `communication_loss` | 0% | 1% | 100% |
+| `tamper` | 3% | 2% | 96% |
+| `stuck` | 4% | 3% | 10% |
 
 **What this shows**
 
 - **Rules are perfect for what they describe and blind to the rest.** They catch every
   negative and zero reading but almost no tampering. Their false alarms come from genuine
   zero readings at low-load hours.
-- **Isolation Forest is a poor fit here.** At 3% contamination it does little better than
-  chance, because most of these anomalies are only odd *for that consumer at that time*.
-- **Stuck readings are the hardest.** One repeated value looks like a normal reading, so
-  XGBoost finds only about half of them.
+- **Isolation Forest only sees the obvious.** It finds about half the spikes and little
+  else, because most of these anomalies are only odd *for that consumer at that time*.
+- **The cut-off is a business choice.** At 0.5, XGBoost catches 84% of anomalies but about
+  two in three alerts are false. At 0.9, 86% of alerts are real and it still catches 73%.
+- **Stuck readings remain unsolved.** One repeated value looks like a normal reading, so
+  every method misses about 90% of them or more.
 
 ![Anomaly timeline for one consumer](assets/anomaly_timeline.png)
 
@@ -172,11 +175,10 @@ smart-meter-anomaly-detection/
 
 ## 🚧 Limitations
 
-- **Synthetic data flatters the model.** `current_a` is calculated before the anomaly is
-  injected, so a mismatch between current and energy gives many anomalies away. Without
-  that feature, PR-AUC falls from 0.95 to 0.81 and precision from 0.96 to 0.36.
+- **The data is synthetic.** Real anomalies are messier and labels are rarely complete, so
+  expect lower scores in the field.
 - **The train/test split is random.** Splitting by time instead (train on the first 80%,
-  test on the last 20%) gives a similar PR-AUC of 0.945.
+  test on the last 20%) gives a similar PR-AUC of 0.80.
 - **Anomalies are single readings.** Real tampering and frozen meters last for hours or
   days.
 
